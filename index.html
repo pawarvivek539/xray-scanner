@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>X-Ray Scanner</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #050308; overflow: hidden; color: #eadcff;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace; -webkit-user-select: none; user-select: none; }
+  #stage { position: absolute; left: 50%; top: calc(50% - 26px); transform: translate(-50%, -50%); }
+  #stage > * { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #cam { transform: scaleX(-1); object-fit: cover; }
+  #bones { filter: drop-shadow(0 0 4px rgba(190,150,255,.85)) drop-shadow(0 0 14px rgba(150,90,255,.45)); pointer-events: none; }
+  #under, #over { pointer-events: none; }
+  #bar { position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; gap: 4px; align-items: center;
+    background: rgba(20,16,28,.82); border: 1px solid rgba(255,255,255,.08); border-radius: 10px; padding: 5px 6px;
+    backdrop-filter: blur(8px); font-size: 11px; }
+  #bar button { font: inherit; color: #cfc3e6; background: transparent; border: 0; border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+  #bar button:hover { background: rgba(255,255,255,.07); }
+  #bar button.on { background: #eadcff; color: #120a1e; }
+  #bar .sep { width: 1px; height: 18px; background: rgba(255,255,255,.12); margin: 0 3px; }
+  #rec.live { color: #fff; background: #d2263b; }
+  #hint { position: fixed; left: 0; right: 0; bottom: 56px; text-align: center; font-size: 11px; color: #d9cdef;
+    text-shadow: 0 1px 3px #000; pointer-events: none; transition: opacity .4s; }
+  #credit { position: fixed; right: 10px; bottom: 4px; font-size: 9px; opacity: .35; }
+  #credit a { color: inherit; }
+  #start { position: fixed; inset: 0; display: grid; place-items: center; background: #050308; z-index: 9; text-align: center; }
+  #start h1 { font-size: 13px; letter-spacing: .4em; font-weight: 500; margin: 0 0 22px; color: #b9a3e6; }
+  #start button { font: inherit; font-size: 15px; letter-spacing: .25em; color: #120a1e; background: #eadcff; border: 0;
+    border-radius: 8px; padding: 14px 30px; cursor: pointer; box-shadow: 0 0 40px rgba(170,120,255,.5); }
+  #start p { margin-top: 14px; font-size: 11px; opacity: .6; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="stage">
+  <video id="cam" playsinline muted></video>
+  <canvas id="under"></canvas>
+  <canvas id="bones"></canvas>
+  <canvas id="over"></canvas>
+</div>
+<div id="hint">Pinch thumb + index, then drag a window over your face or hand · or drag with the mouse</div>
+<div id="bar">
+  <button id="bLabels" class="on">Labels: Key</button>
+  <button id="bTrack" class="on">Trackers</button>
+  <span class="sep"></span>
+  <button id="bClear">Clear windows</button>
+  <button id="bFitM" title="Skull smaller ( [ )">Fit −</button>
+  <button id="bFitP" title="Skull bigger ( ] )">Fit +</button>
+  <span class="sep"></span>
+  <button id="rec">● Rec</button>
+</div>
+<div id="credit">Bone meshes: <a href="https://dbarchive.biosciencedbc.jp/en/bodyparts3d/" target="_blank">BodyParts3D</a>, © The Database Center for Life Science, CC BY 4.0</div>
+<div id="start"><div>
+  <h1>X · R · A · Y &nbsp; S · C · A · N · N · E · R</h1>
+  <button id="go">START</button>
+  <p id="msg">Webcam needed · everything runs in your browser</p>
+</div></div>
+
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { FilesetResolver, HandLandmarker, FaceLandmarker }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const $ = (id) => document.getElementById(id);
+const cam = $("cam"), stage = $("stage");
+const under = $("under").getContext("2d"), over = $("over").getContext("2d");
+const DEMO = new URLSearchParams(location.search).has("demo");
+
+// ================= labels =================
+const SKULL_LABELS = {
+  "frontal bone": ["Frontal bone", 1], "right parietal bone": ["Parietal bone", 1], "left parietal bone": ["Parietal bone (L)", 0],
+  "occipital bone": ["Occipital bone", 0], "sphenoid bone": ["Sphenoid bone", 1], "ethmoid": ["Ethmoid", 0],
+  "right temporal bone": ["Temporal bone", 1], "left temporal bone": ["Temporal bone (L)", 0],
+  "right zygomatic bone": ["Zygomatic bone", 1], "left zygomatic bone": ["Zygomatic bone (L)", 0],
+  "right maxilla": ["Maxilla", 1], "left maxilla": ["Maxilla (L)", 0], "right nasal bone": ["Nasal bone", 1], "left nasal bone": ["Nasal bone (L)", 0],
+  "right lacrimal bone": ["Lacrimal bone", 0], "left lacrimal bone": ["Lacrimal bone (L)", 0],
+  "right palatine bone": ["Palatine bone", 0], "left palatine bone": ["Palatine bone (L)", 0],
+  "right inferior nasal concha": ["Inferior nasal concha", 0], "left inferior nasal concha": ["Inferior nasal concha (L)", 0],
+  "vomer": ["Vomer", 0], "mandible": ["Mandible", 1], "upper teeth": ["Maxillary teeth", 1], "lower teeth": ["Mandibular teeth", 0],
+  "atlas": ["C1 Atlas", 0], "axis": ["C2 Axis", 1], "third cervical vertebra": ["C3", 0], "fourth cervical vertebra": ["C4", 0],
+  "fifth cervical vertebra": ["C5", 0], "sixth cervical vertebra": ["C6", 0], "seventh cervical vertebra": ["C7", 0],
+};
+const FNAME = { thumb: "Thumb", "index finger": "Index", "middle finger": "Middle", "ring finger": "Ring", "little finger": "Little" };
+function handLabel(c) {
+  let m;
+  if ((m = c.match(/^(proximal|middle|distal) phalanx of right (.+)$/))) {
+    const key = m[2] === "index finger" || (m[2] === "thumb" && m[1] === "distal");
+    const nm = m[1][0].toUpperCase() + m[1].slice(1) + " phalanx";
+    return [m[2] === "thumb" && m[1] === "distal" ? "Thumb · distal phalanx" : key ? nm : `${nm} · ${FNAME[m[2]]}`, key];
+  }
+  if ((m = c.match(/^right (\w+) metacarpal bone$/))) {
+    const n = { first: 1, second: 2, third: 3, fourth: 4, fifth: 5 }[m[1]];
+    return [n === 3 ? "Metacarpals" : `Metacarpal ${n}`, n === 3];
+  }
+  const nm = c.replace(/^right /, ""); const cap = nm[0].toUpperCase() + nm.slice(1);
+  return [{ capitate: "Carpal bones · capitate" }[nm] || cap, ["radius", "ulna", "capitate", "scaphoid"].includes(nm)];
+}
+
+// ================= three.js =================
+const renderer = new THREE.WebGLRenderer({ canvas: $("bones"), alpha: true, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.autoClear = false;
+const scene = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 8000);
+camera.position.z = 4000;
+const flick = { value: 1 };
+const XRAY = new THREE.ShaderMaterial({
+  uniforms: { k: flick },
+  vertexShader: `varying vec3 vN; void main(){ vN = normalize(normalMatrix*normal);
+    gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader: `uniform float k; varying vec3 vN;
+    void main(){ float f = 1.0 - abs(vN.z); f = pow(f, 1.6);
+      vec3 core = vec3(0.62, 0.48, 0.95), rim = vec3(1.0, 0.96, 1.0);
+      float a = (0.05 + 0.62*f) * k;
+      gl_FragColor = vec4(mix(core, rim, f) * a, a); }`,
+  transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+});
+
+let rig, skull, jaw, hands = [];
+const labelled = []; // {obj, name, key, center: Vector3 (local)}
+function addLabel(obj, [name, key]) {
+  obj.geometry.computeBoundingBox();
+  labelled.push({ obj, name, key: !!key, center: obj.geometry.boundingBox.getCenter(new THREE.Vector3()) });
+}
+async function loadBones() {
+  const [gltf, r] = await Promise.all([new GLTFLoader().loadAsync("assets/bones.glb"), fetch("assets/rig.json").then((x) => x.json())]);
+  rig = r;
+  const geo = {};
+  gltf.scene.traverse((o) => { if (o.isMesh) geo[o.name.replace(/_/g, " ")] = o.geometry; });
+  skull = new THREE.Group(); skull.matrixAutoUpdate = false; skull.visible = false; scene.add(skull);
+  jaw = new THREE.Group(); jaw.position.fromArray(rig.skull.pivot); skull.add(jaw);
+  for (const c of Object.keys(SKULL_LABELS)) {
+    if (!geo[c]) { console.warn("missing", c); continue; }
+    const m = new THREE.Mesh(geo[c], XRAY);
+    (c === "mandible" || c === "lower teeth" ? jaw : skull).add(m);
+    addLabel(m, SKULL_LABELS[c]);
+  }
+  for (let h = 0; h < 2; h++) {
+    const H = { wrist: new THREE.Group(), bones: {} };
+    H.wrist.matrixAutoUpdate = false; scene.add(H.wrist);
+    for (const [c, g] of Object.entries(geo)) {
+      if (SKULL_LABELS[c] || !/right/.test(c)) continue;
+      const m = new THREE.Mesh(g, XRAY);
+      if (rig.hand.bones[c]) { m.matrixAutoUpdate = false; scene.add(m); H.bones[c] = m; }
+      else H.wrist.add(m);
+      if (h === 0 || true) addLabel(m, handLabel(c));
+    }
+    H.all = [H.wrist, ...Object.values(H.bones)];
+    hands.push(H);
+  }
+}
+
+// ================= layout =================
+let W = 1280, H = 720;
+function layout() {
+  const vw = cam.videoWidth || 1280, vh = cam.videoHeight || 720;
+  const k = Math.min(innerWidth / vw, (innerHeight - 64) / vh);
+  W = Math.round(vw * k); H = Math.round(vh * k);
+  stage.style.width = W + "px"; stage.style.height = H + "px";
+  renderer.setSize(W, H, false);
+  for (const c of [under.canvas, over.canvas]) { c.width = W * devicePixelRatio; c.height = H * devicePixelRatio; }
+  under.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  over.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  Object.assign(camera, { left: -W / 2, right: W / 2, top: H / 2, bottom: -H / 2 });
+  camera.updateProjectionMatrix();
+  if (!wins.length) resetWindows();
+}
+addEventListener("resize", layout);
+
+// ================= scan windows =================
+let wins = [];
+function resetWindows() { const s = Math.min(W, H) * 0.5; wins = [{ x: (W - s) / 2, y: (H - s) / 2 - H * 0.05, w: s, h: s }]; }
+function addWin(r) { if (r.w > 40 && r.h > 40) { wins.push(r); if (wins.length > 4) wins.shift(); } }
+const norm = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) });
+const inWin = (p, r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+let mouse = null; // {mode:'new'|'move', a, b, win, off}
+const stagePt = (e) => { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+stage.addEventListener("pointerdown", (e) => {
+  const p = stagePt(e); stage.setPointerCapture(e.pointerId);
+  const w = [...wins].reverse().find((r) => inWin(p, r));
+  mouse = w ? { mode: "move", win: w, off: { x: p.x - w.x, y: p.y - w.y } } : { mode: "new", a: p, b: p };
+});
+stage.addEventListener("pointermove", (e) => {
+  if (!mouse) return; const p = stagePt(e);
+  if (mouse.mode === "move") { mouse.win.x = p.x - mouse.off.x; mouse.win.y = p.y - mouse.off.y; } else mouse.b = p;
+});
+stage.addEventListener("pointerup", () => { if (mouse?.mode === "new") addWin(norm(mouse.a, mouse.b)); mouse = null; });
+stage.addEventListener("dblclick", (e) => { const p = stagePt(e); wins = wins.filter((r) => !inWin(p, r)); });
+
+// ================= tracking state =================
+const smooth = {};
+function toScene(lms, key, a = 0.5) {
+  const prev = smooth[key];
+  const out = lms.map((p, i) => {
+    const v = new THREE.Vector3((0.5 - p.x) * W, (0.5 - p.y) * H, -p.z * W);
+    return prev ? v.lerp(prev[i], a) : v;
+  });
+  return (smooth[key] = out);
+}
+const scr = (v) => ({ x: v.x + W / 2, y: H / 2 - v.y });
+let fit = 1, face = null, pinch = [{}, {}];
+const mtx = new THREE.Matrix4(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), e3 = new THREE.Vector3();
+const FACE_W_MM = 142;
+
+function poseSkull(P) {
+  const R = e1.subVectors(P[33], P[263]).normalize();
+  const U = e2.subVectors(P[10], P[152]); U.addScaledVector(R, -U.dot(R)).normalize();
+  const Fr = new THREE.Vector3().subVectors(P[1], new THREE.Vector3().addVectors(P[234], P[454]).multiplyScalar(0.5));
+  const F = e3.crossVectors(R, U); if (F.dot(Fr) < 0) F.negate();
+  const s = (P[234].distanceTo(P[454]) / FACE_W_MM) * fit;
+  mtx.makeBasis(R.clone().multiplyScalar(s), U.clone().multiplyScalar(s), F.clone().multiplyScalar(s)).setPosition(P[168]);
+  skull.matrix.copy(mtx); skull.visible = true;
+  const faceH = P[10].distanceTo(P[152]);
+  const open = THREE.MathUtils.clamp((P[13].distanceTo(P[14]) / faceH - 0.015) * 2.6, 0, 0.42);
+  jaw.rotation.x += (open - jaw.rotation.x) * 0.6;
+  // head angles for readout (display only)
+  const yaw = Math.atan2(F.x, F.z) * 57.3, pitch = Math.asin(THREE.MathUtils.clamp(F.y, -1, 1)) * 57.3, roll = Math.atan2(R.y, R.x) * 57.3;
+  const pts = [10, 152, 234, 454, 33, 263, 1, 168, 61, 291, 13, 14].map((i) => scr(P[i]));
+  face = { yaw, pitch, roll, jaw: open / 0.42, widthPx: P[234].distanceTo(P[454]), pts, P };
+}
+
+const HB = (n) => `right ${n} metacarpal bone`, PH = (s, f) => `${s} phalanx of right ${f}`;
+const SEGS = [[HB("first"), 1, 2], [PH("proximal", "thumb"), 2, 3], [PH("distal", "thumb"), 3, 4]];
+[["second", "index finger", 5], ["third", "middle finger", 9], ["fourth", "ring finger", 13], ["fifth", "little finger", 17]]
+  .forEach(([mc, f, i]) => SEGS.push([HB(mc), "base", i], [PH("proximal", f), i, i + 1], [PH("middle", f), i + 1, i + 2], [PH("distal", f), i + 2, i + 3]));
+const tA = new THREE.Vector3(), tB = new THREE.Vector3(), bx = new THREE.Vector3(), by = new THREE.Vector3(), bz = new THREE.Vector3();
+function poseHand(Hh, P) {
+  const Y = new THREE.Vector3().subVectors(P[9], P[0]).normalize();
+  const X = new THREE.Vector3().subVectors(P[5], P[17]); X.addScaledVector(Y, -X.dot(Y)).normalize();
+  const Z = new THREE.Vector3().crossVectors(e1.subVectors(P[5], P[0]), e2.subVectors(P[17], P[0]));
+  Z.addScaledVector(X, -Z.dot(X)).addScaledVector(Y, -Z.dot(Y)).normalize();
+  const s = P[0].distanceTo(P[9]) / rig.hand.wristToMC3;
+  Hh.wrist.matrix.makeBasis(X.clone().multiplyScalar(s), Y.clone().multiplyScalar(s), Z.clone().multiplyScalar(s)).setPosition(P[0]);
+  for (const [c, ia, ib] of SEGS) {
+    const m = Hh.bones[c], info = rig.hand.bones[c];
+    if (ia === "base") tA.fromArray(info.base).applyMatrix4(Hh.wrist.matrix); else tA.copy(P[ia]);
+    tB.copy(P[ib]);
+    if (/distal/.test(c)) tB.lerp(tA, 0.12);           // landmark is the skin fingertip
+    const len = tB.distanceTo(tA); if (len < 1e-3) continue;
+    by.subVectors(tB, tA).divideScalar(len);
+    bx.copy(X).addScaledVector(by, -X.dot(by)).normalize();
+    bz.copy(Z).addScaledVector(by, -Z.dot(by)).addScaledVector(bx, -Z.dot(bx)).normalize();
+    m.matrix.makeBasis(bx.multiplyScalar(s), by.multiplyScalar(len / info.len), bz.multiplyScalar(s)).setPosition(tA);
+  }
+  Hh.all.forEach((o) => (o.visible = true));
+}
+
+// ================= main loop =================
+let handLm, faceLm, lastT = -1, handState = [];
+function track() {
+  if (DEMO) return demoTrack();
+  if (cam.currentTime === lastT || cam.readyState < 2) return;
+  lastT = cam.currentTime;
+  const t = performance.now();
+  const hr = handLm.detectForVideo(cam, t), fr = faceLm.detectForVideo(cam, t);
+  handState = [];
+  hands.forEach((Hh, i) => {
+    const l = hr.landmarks[i];
+    if (!l) { Hh.all.forEach((o) => (o.visible = false)); delete smooth["h" + i]; return; }
+    const P = toScene(l, "h" + i, 0.45); poseHand(Hh, P); handState.push({ P, i });
+  });
+  if (fr.faceLandmarks[0]) poseSkull(toScene(fr.faceLandmarks[0], "f", 0.55));
+  else { skull.visible = false; face = null; delete smooth.f; }
+}
+
+function pinchLogic() {
+  for (const { P, i } of handState) {
+    const a = scr(P[4]), b = scr(P[8]), size = P[0].distanceTo(P[9]);
+    const d = Math.hypot(a.x - b.x, a.y - b.y), mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const st = pinch[i];
+    const on = st.on ? d < size * 0.45 : d < size * 0.28;   // hysteresis
+    st.cursor = mid;
+    if (on && !st.on) { st.on = true; st.a = mid; st.t = performance.now(); }
+    if (on) st.b = mid;
+    if (!on && st.on) { st.on = false; if (performance.now() - st.t > 150) addWin(norm(st.a, st.b)); }
+  }
+  for (let i = handState.length; i < 2; i++) pinch[i] = {};
+}
+
+let labelMode = (new URLSearchParams(location.search).get("labels")|0) || 1, trackers = true; // 0 off, 1 key, 2 all
+const wp = new THREE.Vector3();
+function frame(now) {
+  requestAnimationFrame(frame);
+  track(); pinchLogic();
+  flick.value = 0.94 + 0.05 * Math.sin(now / 70) + (Math.random() - 0.5) * 0.05;
+  scene.updateMatrixWorld();
+
+  under.clearRect(0, 0, W, H);
+  for (const r of wins) {
+    under.fillStyle = "rgba(10,4,22,.62)"; under.fillRect(r.x, r.y, r.w, r.h);
+  }
+  renderer.setScissorTest(false); renderer.clear();
+  renderer.setScissorTest(true);
+  for (const r of wins) {
+    renderer.setScissor(r.x, H - r.y - r.h, r.w, r.h); renderer.setViewport(0, 0, W, H);
+    renderer.render(scene, camera);
+  }
+  drawOverlay(now);
+  if (recording) compose();
+}
+
+// ================= overlay drawing =================
+function drawOverlay(now) {
+  const g = over; g.clearRect(0, 0, W, H);
+  g.lineWidth = 1; g.font = "10px ui-monospace, Menlo, monospace"; g.textBaseline = "middle";
+  // face trackers (like a tracking rig)
+  if (trackers && face) {
+    const p = face.pts; g.strokeStyle = "rgba(255,255,255,.75)";
+    g.beginPath(); g.moveTo(p[0].x + (p[0].x - p[1].x) * 0.35, p[0].y + (p[0].y - p[1].y) * 0.35); g.lineTo(p[1].x, p[1].y);
+    g.moveTo(p[2].x, (p[4].y + p[5].y) / 2); g.lineTo(p[3].x, (p[4].y + p[5].y) / 2); g.stroke();
+    for (const q of p.slice(0, 10)) g.strokeRect(q.x - 3, q.y - 3, 6, 6);
+  }
+  if (trackers) for (const { P } of handState) {
+    g.fillStyle = "rgba(255,255,255,.8)";
+    for (const i of [0, 4, 8, 12, 16, 20]) { const q = scr(P[i]); g.fillRect(q.x - 1.5, q.y - 1.5, 3, 3); }
+  }
+  // windows
+  wins.forEach((r, wi) => drawWindow(g, r, wi, now));
+  // in-progress windows
+  const drafts = [];
+  if (mouse?.mode === "new") drafts.push(norm(mouse.a, mouse.b));
+  pinch.forEach((st) => { if (st.on) drafts.push(norm(st.a, st.b)); });
+  g.setLineDash([4, 4]); g.strokeStyle = "rgba(255,255,255,.9)";
+  for (const r of drafts) g.strokeRect(r.x, r.y, r.w, r.h);
+  g.setLineDash([]);
+  pinch.forEach((st) => {
+    if (!st.cursor) return;
+    g.strokeStyle = st.on ? "#fff" : "rgba(255,255,255,.5)"; g.beginPath();
+    g.arc(st.cursor.x, st.cursor.y, st.on ? 6 : 9, 0, 7); g.stroke();
+  });
+  drawLabels(g);
+}
+
+function drawWindow(g, r, wi, now) {
+  const { x, y, w, h } = r, c = 14;
+  g.strokeStyle = "rgba(255,255,255,.55)"; g.strokeRect(x + .5, y + .5, w, h);
+  g.strokeStyle = "#fff"; g.lineWidth = 2; g.beginPath();
+  for (const [px, py, dx, dy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]]) {
+    g.moveTo(px + dx * c, py); g.lineTo(px, py); g.lineTo(px, py + dy * c);
+  }
+  g.stroke(); g.lineWidth = 1;
+  // rulers
+  g.strokeStyle = "rgba(255,255,255,.4)"; g.beginPath();
+  for (let i = 1; i < 20; i++) { const t = i / 20, L = i % 5 ? 3 : 6;
+    g.moveTo(x + w * t, y + h); g.lineTo(x + w * t, y + h - L); g.moveTo(x, y + h * t); g.lineTo(x + L, y + h * t); }
+  g.stroke();
+  // centre mark
+  g.strokeStyle = "rgba(255,255,255,.7)"; g.beginPath();
+  g.moveTo(x + w / 2 - 4, y + h / 2); g.lineTo(x + w / 2 + 4, y + h / 2); g.moveTo(x + w / 2, y + h / 2 - 4); g.lineTo(x + w / 2, y + h / 2 + 4); g.stroke();
+  // what's inside?
+  const headIn = face && face.pts.slice(0, 8).some((p) => inWin(p, r));
+  const handIn = handState.filter(({ P }) => [0, 5, 9, 13, 17, 8, 12].some((i) => inWin(scr(P[i]), r))).length;
+  // readout column
+  const rx = x + w + 10 > W - 110 ? x - 104 : x + w + 10;
+  let ry = y + 8;
+  g.strokeStyle = "rgba(255,255,255,.75)"; g.beginPath();
+  for (let i = 0; i <= 60; i++) { const q = rx + i * 1.5, v = Math.sin(i * 0.55 + now / 120 + wi) * (headIn || handIn ? 3.5 : 1.2) + (Math.random() - 0.5) * 1.2;
+    i ? g.lineTo(q, ry + v) : g.moveTo(q, ry + v); }
+  g.stroke(); ry += 14;
+  const f2 = (v) => (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(1).padStart(4, "0");
+  const rows = [["SCAN", headIn || handIn ? "ACTIVE" : "IDLE"], ["TARGET", headIn ? (handIn ? "SKULL+HAND" : "SKULL") : handIn ? `HAND x${handIn}` : "—"]];
+  if (face && headIn) rows.push(["YAW", f2(face.yaw)], ["PITCH", f2(face.pitch)], ["ROLL", f2(face.roll)], ["JAW", Math.round(face.jaw * 100) + "%"],
+    ["RANGE", Math.round((14.5 * 0.9 * (cam.videoWidth || 1280)) / (face.widthPx * (cam.videoWidth || 1280) / W)) + " CM"]);
+  rows.push(["SIZE", `${Math.round(w)}×${Math.round(h)}`]);
+  for (const [k, v] of rows) {
+    g.fillStyle = "rgba(255,255,255,.55)"; g.fillText(k, rx, ry);
+    g.fillStyle = "#fff"; g.fillText(v, rx + 48, ry); ry += 13;
+  }
+}
+
+function drawLabels(g) {
+  if (!labelMode || !wins.length) return;
+  const items = [];
+  for (const L of labelled) {
+    if (!L.obj.visible || (L.obj.parent && !isVisible(L.obj)) || (labelMode === 1 && !L.key)) continue;
+    wp.copy(L.center).applyMatrix4(L.obj.matrixWorld);
+    const p = scr(wp);
+    const r = wins.find((r) => inWin(p, r)); if (!r) continue;
+    items.push({ p, r, name: L.name.toUpperCase() });
+  }
+  // one column per window side; stack by y, avoid overlaps
+  const groups = new Map();
+  for (const it of items) {
+    const left = it.p.x < it.r.x + it.r.w / 2;
+    const k = wins.indexOf(it.r) + (left ? "L" : "R"); (groups.get(k) || groups.set(k, []).get(k)).push({ ...it, left });
+  }
+  g.font = "10px ui-monospace, Menlo, monospace";
+  for (const list of groups.values()) {
+    list.sort((a, b) => a.p.y - b.p.y);
+    let last = -1e9;
+    for (const it of list) { it.ly = Math.max(it.p.y, last + 15); last = it.ly; }
+    for (const it of list) {
+      const tw = g.measureText(it.name).width + 10;
+      let lx = it.left ? it.r.x - 18 - tw : it.r.x + it.r.w + 18;
+      if (!it.left && it.r.x + it.r.w + 140 > W && wins.length) lx = Math.min(lx, W - tw - 4);
+      if (it.left && lx < 4) lx = 4;
+      const ex = it.left ? lx + tw : lx;
+      g.strokeStyle = "rgba(235,220,255,.8)"; g.beginPath(); g.moveTo(it.p.x, it.p.y);
+      g.lineTo(it.left ? it.r.x - 8 : it.r.x + it.r.w + 8, it.ly); g.lineTo(ex, it.ly); g.stroke();
+      g.fillStyle = "#fff"; g.beginPath(); g.arc(it.p.x, it.p.y, 2.2, 0, 7); g.fill();
+      g.fillStyle = "rgba(14,8,26,.78)"; g.fillRect(lx, it.ly - 8, tw, 16);
+      g.strokeStyle = "rgba(235,220,255,.35)"; g.strokeRect(lx + .5, it.ly - 7.5, tw - 1, 15);
+      g.fillStyle = "#f1e8ff"; g.fillText(it.name, lx + 5, it.ly + 0.5);
+    }
+  }
+}
+function isVisible(o) { for (; o; o = o.parent) if (!o.visible) return false; return true; }
+
+// ================= recording =================
+let recording = null, comp, cctx;
+function compose() {
+  cctx.save(); cctx.translate(W, 0); cctx.scale(-1, 1);
+  if (!DEMO) cctx.drawImage(cam, 0, 0, W, H); else { cctx.fillStyle = "#1a1424"; cctx.fillRect(0, 0, W, H); }
+  cctx.restore();
+  cctx.drawImage(under.canvas, 0, 0, W, H);
+  cctx.save(); cctx.filter = "drop-shadow(0 0 4px rgba(190,150,255,.85))"; cctx.drawImage(renderer.domElement, 0, 0, W, H); cctx.restore();
+  cctx.drawImage(over.canvas, 0, 0, W, H);
+}
+$("rec").onclick = () => {
+  if (recording) { recording.stop(); return; }
+  comp = document.createElement("canvas"); comp.width = W; comp.height = H; cctx = comp.getContext("2d");
+  const type = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9", "video/webm"].find((t) => MediaRecorder.isTypeSupported(t));
+  const rec = new MediaRecorder(comp.captureStream(30), { mimeType: type, videoBitsPerSecond: 8e6 });
+  const chunks = []; rec.ondataavailable = (e) => chunks.push(e.data);
+  rec.onstop = () => {
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(chunks, { type }));
+    a.download = `xray-scan-${Date.now()}.${type.includes("mp4") ? "mp4" : "webm"}`; a.click();
+    recording = null; $("rec").classList.remove("live"); $("rec").textContent = "● Rec";
+  };
+  rec.start(); recording = rec; $("rec").classList.add("live"); $("rec").textContent = "■ Stop";
+};
+
+// ================= toolbar =================
+$("bLabels").onclick = (e) => { labelMode = (labelMode + 1) % 3; e.target.textContent = "Labels: " + ["Off", "Key", "All"][labelMode]; e.target.classList.toggle("on", !!labelMode); };
+$("bTrack").onclick = (e) => { trackers = !trackers; e.target.classList.toggle("on", trackers); };
+$("bClear").onclick = () => (wins = []);
+$("bFitM").onclick = () => (fit *= 0.96); $("bFitP").onclick = () => (fit *= 1.04);
+addEventListener("keydown", (e) => {
+  if (e.key === "[") fit *= 0.96; if (e.key === "]") fit *= 1.04;
+  if (e.key === "l") $("bLabels").click(); if (e.key === "c") wins = []; if (e.key === "r") $("rec").click();
+});
+setTimeout(() => ($("hint").style.opacity = 0.0), 15000);
+
+// ================= demo (no camera) =================
+const FACE_MM = { 168: [0, 0, 0], 33: [44, -8, -14], 263: [-44, -8, -14], 10: [0, 62, -6], 152: [0, -118, -12],
+  234: [71, -14, -78], 454: [-71, -14, -78], 1: [0, -44, 22], 13: [0, -78, 8], 14: [0, -80, 8], 61: [24, -82, -4], 291: [-24, -82, -4] };
+function demoTrack() {
+  const t = performance.now() / 1000;
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.sin(t * 0.7) * 0.25, Math.sin(t * 0.5) * 0.6, Math.sin(t * 0.3) * 0.1));
+  const s = (Math.min(W, H) * 0.3) / FACE_W_MM, c = new THREE.Vector3(-W * 0.18, H * 0.05, 0);
+  const P = [];
+  for (const [i, v] of Object.entries(FACE_MM)) {
+    P[i] = new THREE.Vector3(...v).applyQuaternion(q).multiplyScalar(s).add(c);
+    if (+i === 14) P[i].y -= Math.max(0, Math.sin(t * 1.3)) * 14 * s;
+  }
+  poseSkull(P);
+  // hand from the rig's own joints: [0 wrist, 1..4 thumb, 5..8 index, ...]
+  const B = rig.hand.bones, tip = (c) => B[c].tip, base = (c) => B[c].base;
+  const L = [[0, 0, 0], base(HB("first")), tip(HB("first")), tip(PH("proximal", "thumb")), tip(PH("distal", "thumb"))];
+  [["second", "index finger"], ["third", "middle finger"], ["fourth", "ring finger"], ["fifth", "little finger"]].forEach(([m, f]) =>
+    L.push(tip(HB(m)), tip(PH("proximal", f)), tip(PH("middle", f)), tip(PH("distal", f))));
+  const qh = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.2, Math.sin(t * 0.6) * 0.9, Math.sin(t * 0.4) * 0.3));
+  const sh = (H * 0.55) / 180, ch = new THREE.Vector3(W * 0.22, -H * 0.3, 0);
+  const PH_ = L.map((v) => new THREE.Vector3(-v[0], v[1], v[2]).applyQuaternion(qh).multiplyScalar(sh).add(ch));
+  poseHand(hands[0], PH_); handState = [{ P: PH_, i: 0 }];
+  hands[1].all.forEach((o) => (o.visible = false));
+}
+
+// ================= boot =================
+async function start() {
+  $("msg").textContent = "Loading bone meshes…";
+  await loadBones();
+  if (DEMO) { layout(); wins = [{ x: W * 0.12, y: H * 0.08, w: W * 0.36, h: H * 0.78 }, { x: W * 0.56, y: H * 0.1, w: W * 0.36, h: H * 0.8 }];
+    $("start").remove(); requestAnimationFrame(frame); return; }
+  $("msg").textContent = "Loading tracking models…";
+  const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const base = "https://storage.googleapis.com/mediapipe-models/";
+  [handLm, faceLm] = await Promise.all([
+    HandLandmarker.createFromOptions(fs, { runningMode: "VIDEO", numHands: 2,
+      baseOptions: { modelAssetPath: base + "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" } }),
+    FaceLandmarker.createFromOptions(fs, { runningMode: "VIDEO", numFaces: 1,
+      baseOptions: { modelAssetPath: base + "face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate: "GPU" } }),
+  ]);
+  $("msg").textContent = "Starting camera…";
+  cam.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" } });
+  await cam.play();
+  layout(); $("start").remove(); requestAnimationFrame(frame);
+}
+$("go").onclick = () => start().catch((e) => { $("msg").textContent = "Error: " + e.message; console.error(e); });
+if (DEMO) $("go").click();
+</script>
+</body>
+</html>

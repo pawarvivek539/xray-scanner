@@ -1,0 +1,6 @@
+.DS_Store
+bp3d/
+*.zip
+prev_*.png
+__pycache__/
+.gstack/
